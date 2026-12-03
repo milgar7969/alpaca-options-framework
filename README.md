@@ -45,8 +45,8 @@ If an `asyncio.CancelledError` tears through your buy task mid-fill-wait (WebSoc
 **9. Feed teardown can hang the event loop at end-of-day**
 Stopping the WebSocket streams (`feed.stop()`) can block the event loop for 20+ seconds. If you run a watchdog that restarts on a silent loop, this creates a restart cascade: each fresh boot is already past the time stop, immediately re-fires it, hangs again, restarts again. The framework sidesteps the teardown entirely — after the time stop closes all positions, it **verifies the account is flat via REST (with retries), then hard-exits with `os._exit(0)`**. Observed live: flat-check plus exit completes in under 100ms.
 
-**10. The interrupt that hits your buy isn't always a `CancelledError`**
-Quirk #8's recovery path never fired live: when a buy gets interrupted mid-fill-wait, the exception that actually arrives is often `AttributeError: 'CANCELLED'` from inside alpaca-py, not `asyncio.CancelledError`. Meanwhile the next quote tick sees no position and fires a *second* buy, which leaves you with a duplicate fill. The framework catches `(asyncio.CancelledError, Exception)` around the buy. On any ambiguous outcome it keeps `entry_pending` **latched** so no duplicate can fire, cancels open option orders, and auto-releases the latch after 20 seconds so entries can't wedge. A late fill that slips through is still caught by the ghost sweeper.
+**10. Correction: the `AttributeError: 'CANCELLED'` was our bug, not alpaca-py's**
+Earlier versions of this README described a mid-fill-wait `AttributeError: 'CANCELLED'` as an alpaca-py quirk. It wasn't. `_wait_for_fill()` checked `OrderStatus.CANCELLED`, but alpaca-py spells it `OrderStatus.CANCELED` (one L). Any buy that wasn't already filled at the first 2-second status poll raised that `AttributeError`, so the bot gave up on slow fills, cancelled them, and any contracts that had already partly filled stayed on the account as untracked "ghost" positions. Fixed in December 2026: the enum name is corrected, and after a cancel `_settle_after_cancel()` polls until the order is final and adopts whatever filled, full or partial, sizing the position from `filled_qty`. The defensive layers stay as backstops: the `entry_pending` latch on any ambiguous buy outcome (auto-released after 20 seconds) and the ghost sweeper. Lesson: when an error message looks like it came from the broker, check the full traceback before building workarounds around it.
 
 ---
 
@@ -90,6 +90,7 @@ alpaca-options-framework/
 ├── orb_filter.py   Clock-hour ORB directional regime filter (shadow mode)
 ├── exit_shadow.py  Exit-parameter shadow: virtual twins under alternative exit rules
 ├── gate_shadow.py  Gate-continuation shadow: what if we hadn't stopped for the day?
+├── entry_shadow.py Entry-filter shadow: logs candidate entry filters, never blocks
 ├── kpi_dashboard.py  Self-contained HTML KPI report generator (see below)
 │
 └── signals.py      Entry and exit signal logic — the LIVE strategy, as traded
@@ -201,7 +202,8 @@ It always returns `True` — zero effect on trading. After enough sessions you c
 
 The same idea, extended to exits and session gates:
 
-- **`exit_shadow.py`**: on every real entry it spawns virtual "twins" under alternative exit parameters (a tighter trail, a wider SPY-stop, no SPY-stop at all) plus a `baseline` twin that mirrors the live config. All twins consume the same live quote stream and settle at the bid. A wider stop fires *later* than the live one, so twins outlive the real exit and keep tracking quotes until their own rule triggers. Compare each variant against `baseline` rather than against booked P&L: they share the same fill model, so the comparison is apples-to-apples.
+- **`exit_shadow.py`**: on every real entry it spawns virtual "twins" under alternative exit parameters (a tighter trail, a "ratchet" trail that tightens only after a +30% run, a wider SPY-stop, no SPY-stop at all) plus a `baseline` twin that mirrors the live config. All twins consume the same live quote stream and settle at the bid. A wider stop fires *later* than the live one, so twins outlive the real exit and keep tracking quotes until their own rule triggers. Compare each variant against `baseline` rather than against booked P&L: they share the same fill model, so the comparison is apples-to-apples.
+- **`entry_shadow.py`**: for every real entry it logs whether candidate entry filters (recent SPY push, strike distance band, session extreme) would have passed, to a CSV you can join to the trade log later. Never blocks a trade.
 - **`gate_shadow.py`**: once a profit-target or win-streak gate locks the bot, it keeps taking the entries the bot *would* have taken as virtual positions, with the same cooldown, noon cutoff and sizer. At the time stop it logs `actual vs would-have`, so you can tell whether stopping saved money or cost it.
 
 Twins place no orders, and every call into them is wrapped in try/except, so a bug there can't touch a live order. One lesson from running them: a variant that looks great for a few weeks can flip sign when the market regime changes. Give a shadow months, not days, before you ship it.

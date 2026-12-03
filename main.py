@@ -49,6 +49,7 @@ from risk import RiskManager
 from exit_shadow import ExitShadow
 from gate_shadow import GateShadow
 from orb_filter import ORBFilter
+from entry_shadow import EntryShadow
 from signals import check_entry
 from state import BotState, Position
 from strikes import startup_atr, compute_dynamic_strikes
@@ -73,6 +74,7 @@ bot_state       = BotState()
 risk_manager    = RiskManager()
 order_manager   = OrderManager()
 orb_filter      = ORBFilter()
+entry_shadow    = EntryShadow()
 exit_shadow     = ExitShadow()
 gate_shadow     = GateShadow()
 
@@ -152,6 +154,10 @@ async def on_spy_bar(bar):
     # ORB filter — update on every bar (records only the first bar of each hour)
     bar_time = b.t.astimezone(config.ET).time()
     orb_filter.on_bar(bar_time, b.high, b.low)
+    try:
+        entry_shadow.on_bar(b)   # observe-only: tracks 5-bar push + session range
+    except Exception as e:
+        logger.error("entry_shadow.on_bar failed (ignored): %s", e)
 
     # Fire market-open event on first RTH bar (≥ 09:30 ET)
     bar_time = b.t.astimezone(config.ET).time()
@@ -365,6 +371,11 @@ async def _evaluate_entry(symbol: str):
 
         # ORB shadow filter — logs BLOCK/ALLOW without preventing the trade
         orb_filter.check_shadow(side, symbol)
+        # Entry-filter shadow — logs push / strike band / session-extreme flags, never blocks
+        try:
+            entry_shadow.check_shadow(side, symbol, strike, bot_state.spy_price)
+        except Exception as e:
+            logger.error("entry_shadow.check_shadow failed (ignored): %s", e)
 
         entry_mid   = quote.mid
         qty         = risk_manager.size_trade(entry_mid)
@@ -416,6 +427,16 @@ async def _evaluate_entry(symbol: str):
             return
 
         fill_price = order_manager.get_fill_price(order)
+        # Size the position from what ACTUALLY filled — a partial fill recovered
+        # after a cancel is fewer contracts than requested.
+        try:
+            filled_qty = int(float(order.filled_qty or 0))
+        except (TypeError, ValueError):
+            filled_qty = 0
+        if 0 < filled_qty < qty:
+            logger.warning("PARTIAL entry: %s filled %d of %d — tracking %d",
+                           symbol, filled_qty, qty, filled_qty)
+            qty = filled_qty
         if fill_price <= 0:
             logger.warning("Fill price unavailable for %s", symbol)
             order_manager.cancel_all_options()
@@ -517,6 +538,16 @@ def _print_trades():
         print("  " + "-" * 82)
         print(f"  {'TOTAL':>65}  ${total:>+7.2f}")
     print("─" * 86 + "\n")
+
+
+def _print_trades_on_exit():
+    """Show the day's trades as the bot quits. Must never block the exit, and
+    flushes because os._exit() discards anything still in the stdout buffer."""
+    try:
+        _print_trades()
+        sys.stdout.flush()
+    except Exception as e:
+        logger.error("Could not print trades on exit (ignored): %s", e)
 
 
 def _print_options():
@@ -1128,6 +1159,7 @@ async def _confirm_flat_and_exit():
         if not open_opts:
             logger.info("TIME STOP: confirmed flat on Alpaca — exiting cleanly.")
             order_manager.cancel_all_options()   # clear any dangling limit orders
+            _print_trades_on_exit()
             os._exit(0)
 
         for p in open_opts:
@@ -1147,6 +1179,7 @@ async def _confirm_flat_and_exit():
         "*** CHECK ALPACA for a residual open option position. ***",
         MAX_CLOSE_ATTEMPTS,
     )
+    _print_trades_on_exit()
     os._exit(0)
 
 
@@ -1200,6 +1233,10 @@ async def main():
             for b in raw
         ]
         momentum_engine.preseed(seed_bars)
+        try:
+            entry_shadow.preseed(seed_bars)
+        except Exception as e:
+            logger.error("entry_shadow.preseed failed (ignored): %s", e)
         if seed_bars:
             bot_state.spy_price = seed_bars[-1].close
     except Exception as e:
@@ -1254,6 +1291,7 @@ async def main():
     def _signal_shutdown():
         async def _do():
             await _shutdown("Ctrl+C / SIGTERM")
+            _print_trades_on_exit()
             os._exit(0)
         asyncio.create_task(_do())
 
@@ -1276,6 +1314,7 @@ async def main():
                         except Exception:
                             # Event loop may be frozen — force exit regardless
                             logger.warning("Event loop unresponsive — forcing exit.")
+                        _print_trades_on_exit()
                         os._exit(0)
                     elif line == "r":
                         logger.info("Keyboard restart requested — positions left open for recovery.")

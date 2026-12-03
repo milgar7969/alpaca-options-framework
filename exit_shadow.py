@@ -20,6 +20,8 @@ Variants (see VARIANTS below):
   tight_trail — PEAK_TRAIL_PCT 0.92 (live 0.88): give back 8% of peak, not 12%.
   wide_stop   — SPY_STOP_FLOOR 0.25 / ATR_MULT 1.00 (live 0.10 / 0.75).
   both        — tight_trail + wide_stop combined.
+  no_spy_stop — underlying SPY stop disabled.
+  ratchet     — 0.88 trail, tightening to 0.92 once the peak reaches 1.30x entry.
 
 Each twin exit emits one line, parsed by kpi_dashboard.py:
   EXIT_SHADOW | variant=<name> symbol=<occ> entry=<f> exit=<f> qty=<n>
@@ -49,6 +51,11 @@ VARIANTS = {
     # option stop at 0.50x. Tests whether recovered false-stops outweigh the
     # deeper losses on genuine adverse moves that now ride down to -50%.
     "no_spy_stop": {"disable_spy_stop": True},
+    # ratchet: live 0.88 trail for normal moves, tightened to 0.92 once the peak
+    # reaches 1.30x entry. Targets runners that stall between +30% and the +50%
+    # TP and give back half the gain (e.g. 11/20: peak +$116, booked +$62).
+    # Risk it measures: it also tightens on trades on their way to the full TP.
+    "ratchet":     {"ratchet_at": 1.30, "ratchet_pct": 0.92},
 }
 
 # Drop a twin that has heard nothing for this long (symbol fell out of the
@@ -85,7 +92,11 @@ class _Twin:
         return VARIANTS[self.variant].get(key, default)
 
     @property
-    def trail_pct(self):   return self.p("trail_pct",  config.PEAK_TRAIL_PCT)
+    def trail_pct(self):
+        at = self.p("ratchet_at", None)
+        if at is not None and self.peak_mid >= self.entry_price * at:
+            return self.p("ratchet_pct", config.PEAK_TRAIL_PCT)
+        return self.p("trail_pct", config.PEAK_TRAIL_PCT)
     @property
     def stop_floor(self):  return self.p("stop_floor", config.SPY_STOP_FLOOR)
     @property

@@ -373,6 +373,7 @@ def build(days: int, out_path: str):
         "wide_stop":   "wide_stop (0.25 / 1.0)",
         "both":        "both",
         "no_spy_stop": "no_spy_stop (underlying stop OFF)",
+        "ratchet":     "ratchet (0.88 → 0.92 at +30%; from 11/23, fewer days)",
     }
     xs_days = sorted({x["date"] for x in xshad})
     xs_agg  = {}
@@ -408,7 +409,7 @@ def build(days: int, out_path: str):
 
     if xs_agg:
         rows = []
-        for v in ["baseline", "tight_trail", "wide_stop", "both", "no_spy_stop"]:
+        for v in ["baseline", "tight_trail", "wide_stop", "both", "no_spy_stop", "ratchet"]:
             if v not in xs_agg:
                 continue
             a   = xs_agg[v]

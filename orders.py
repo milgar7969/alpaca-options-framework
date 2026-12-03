@@ -11,6 +11,7 @@ So: buy_limit() for entry, close_position() for all exits.
 """
 
 import asyncio
+import time
 import datetime
 import logging
 from typing import Optional
@@ -81,36 +82,32 @@ class OrderManager:
             # a duplicate entry on the next quote tick.
             logger.warning("BUY fill-wait cancelled — attempting cancel of %s", order.id)
             self._cancel(order.id)
-            try:
-                status = self._client.get_order_by_id(str(order.id))
-                if status.status == OrderStatus.FILLED:
-                    logger.warning(
-                        "RECOVERED: order %s filled (%.2f × %d) despite cancel — "
-                        "returning as a normal fill",
-                        order.id,
-                        float(status.filled_avg_price or 0),
-                        int(float(status.filled_qty or qty)),
-                    )
-                    return status
-            except Exception as e:
-                logger.error("Post-cancel status check failed: %s", e)
+            status = self._settle_after_cancel(order.id)
+            if status is not None:
+                logger.warning(
+                    "RECOVERED: order %s filled %d/%d @ %.2f despite cancel — "
+                    "tracking the filled contracts",
+                    order.id, int(float(status.filled_qty)), qty,
+                    float(status.filled_avg_price or 0),
+                )
+                return status
             raise
 
         if filled is None:
             logger.warning("BUY timed out, cancelling: %s", order.id)
             self._cancel(order.id)
-            # Give Alpaca a moment then verify the order didn't fill after timeout
+            # The cancel can lose a race with fills: wait for Alpaca to settle the
+            # order, then adopt whatever DID fill (full or partial) so it is
+            # tracked locally instead of becoming a ghost for the sweeper.
             await asyncio.sleep(1)
-            try:
-                status = self._client.get_order_by_id(str(order.id))
-                if status.status == OrderStatus.FILLED:
-                    logger.warning(
-                        "BUY filled after timeout — recovering fill: %s avg=%.2f",
-                        order.id, float(status.filled_avg_price or 0),
-                    )
-                    return status   # return filled order so position is tracked locally
-            except Exception as e:
-                logger.error("Post-timeout order check failed: %s", e)
+            status = self._settle_after_cancel(order.id)
+            if status is not None:
+                logger.warning(
+                    "BUY filled %d/%d after timeout — recovering fill: %s avg=%.2f",
+                    int(float(status.filled_qty)), qty, order.id,
+                    float(status.filled_avg_price or 0),
+                )
+                return status   # caller sizes the position from filled_qty
 
         return filled
 
@@ -164,11 +161,40 @@ class OrderManager:
                 logger.info("Filled: %s avg=%.2f", order_id,
                             float(order.filled_avg_price or 0))
                 return order
-            if order.status in (OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+            if order.status in (OrderStatus.CANCELED, OrderStatus.EXPIRED,
                                 OrderStatus.REJECTED):
                 logger.warning("Order %s terminal: %s", order_id, order.status)
                 return None
         return None
+
+    def _settle_after_cancel(self, order_id, tries: int = 5) -> Optional[Order]:
+        """After a cancel request, poll until the order reaches a final state
+        (filled / canceled / expired / rejected), then return it if ANY contracts
+        filled, else None. Synchronous on purpose: it must also run inside a
+        CancelledError handler, where awaiting is not safe. ~2.5s worst case."""
+        final = (OrderStatus.FILLED, OrderStatus.CANCELED,
+                 OrderStatus.EXPIRED, OrderStatus.REJECTED)
+        status = None
+        for i in range(tries):
+            try:
+                status = self._client.get_order_by_id(str(order_id))
+            except Exception as e:
+                logger.error("Post-cancel status check failed: %s", e)
+                status = None
+            if status is not None and status.status in final:
+                break
+            time.sleep(0.5)
+        if status is None:
+            return None
+        try:
+            filled = float(status.filled_qty or 0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        if status.status not in final:
+            logger.warning("Order %s still %s after cancel — filled so far: %s "
+                           "(ghost sweeper covers any later fill)",
+                           order_id, status.status, filled)
+        return status if filled > 0 else None
 
     def _cancel(self, order_id: str):
         try:
